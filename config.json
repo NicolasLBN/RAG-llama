@@ -28,7 +28,8 @@
     },
   "generation": {
     "temperature": 0.0,
-    "max_tokens": 280,
+    "max_tokens": 150,
+    "repeat_penalty": 1.1,
     "timeout_s": 180
   },
   "logging": {

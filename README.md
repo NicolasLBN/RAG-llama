@@ -61,11 +61,25 @@ Attends que Qwen ait fini de charger (~2 Go en RAM) avant d’interroger le chat
 
 ## Environnement Python
 
+Windows (PowerShell) :
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
+
+Linux (Ubuntu/Debian) :
+
+```bash
+sudo apt install python3-venv python3-dev build-essential   # une seule fois
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Sur Ubuntu récent, `pip install` hors venv échoue avec `externally-managed-environment` : toujours activer le venv avant (le prompt doit afficher `(.venv)`).
 
 ## Indexation des manuels (PC de préparation)
 
@@ -110,14 +124,63 @@ Descriptions d’images hors ligne (optionnel) : `image_captions.json` au format
 
 ## Interface chat (RAG)
 
-L’UI llama.cpp sur le port **8080** parle directement à Qwen, **sans** les manuels. Pour l’opérateur, lancer l’UI qui appelle le pipeline RAG :
+L’UI llama.cpp sur le port **8080** parle directement à Qwen, **sans** les manuels. Pour l’opérateur, lancer l’UI `ui.py`, qui passe par le pipeline RAG.
+
+Prérequis :
+
+1. services démarrés : `docker compose up -d` (embed :8081 + chat :8080)
+2. manuels indexés : `chroma_db/` rempli par `ingest.py`
+3. venv Python activé
+
+Linux :
+
+```bash
+cd RAG-llama
+source .venv/bin/activate
+python ui.py
+```
+
+Windows (PowerShell) :
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python ui.py
 ```
 
-Ouvrir http://127.0.0.1:8090 — les questions passent par `answer_question()` (même logique que `ask.py`), avec sources sous la réponse.
+Au démarrage, le script attend que `llama-embed` et `llama-chat` répondent, puis affiche :
+
+```
+UI RAG: http://127.0.0.1:8090
+Ctrl+C pour arreter.
+```
+
+Ouvrir http://127.0.0.1:8090 dans un navigateur. Les questions passent par `answer_question()` (même logique que `ask.py`), et les sources s’affichent sous la réponse.
+
+Options :
+
+```bash
+python ui.py --port 9000            # autre port
+python ui.py --host 0.0.0.0         # accessible depuis le réseau (ex. écran HMI distant)
+```
+
+Par défaut, l’UI n’écoute que sur `127.0.0.1` (accès local uniquement).
+
+Endpoints exposés :
+
+| Route | Méthode | Rôle |
+|---|---|---|
+| `/` | GET | Page de chat (`static/index.html`) |
+| `/api/health` | GET | État des services : `{"ok", "embed", "chat"}` (503 si l’un est KO) |
+| `/api/ask` | POST | `{"question": "...", "lang": "fr"}` → `{"answer", "confidence", "sources"}` |
+
+Test rapide sans navigateur :
+
+```bash
+curl http://127.0.0.1:8090/api/health
+curl -X POST http://127.0.0.1:8090/api/ask -H "Content-Type: application/json" -d '{"question":"Comment démarrer la machine OPTIJET ?","lang":"fr"}'
+```
+
+Si le script reste bloqué sur « Attente de llama-embed et llama-chat », vérifier `docker compose ps` et `docker compose logs llama-chat` (Qwen met un moment à charger).
 
 ## Poser une question (ligne de commande)
 
@@ -208,7 +271,9 @@ docker stats
 | `config.json` | Paramètres ajustables |
 | `synonyms.json` | Synonymes |
 | `ingest.py` | Indexation des PDF — [FR](docs/moteur.md) / [EN](docs/engine.md) |
-| `ask.py` | Question opérateur |
+| `ask.py` | Question opérateur (CLI) |
+| `ui.py` | UI chat RAG (port 8090) |
+| `static/` | Page web de l’UI |
 | `rag.py` | Embeddings / Chroma / chat — [FR](docs/moteur.md) / [EN](docs/engine.md) |
 | `evaluate.py` | Recall@k — [FR](docs/moteur.md) / [EN](docs/engine.md) |
 | `evaluation.json` | Jeu de test |

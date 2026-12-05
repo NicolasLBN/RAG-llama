@@ -43,7 +43,7 @@ DEFAULTS: dict[str, Any] = {
         "min_final_score": 0.32,
         "enrich_query": True,
     },
-    "generation": {"temperature": 0.0, "max_tokens": 280, "timeout_s": 180},
+    "generation": {"temperature": 0.0, "max_tokens": 150, "repeat_penalty": 1.1, "timeout_s": 180},
     "logging": {"level": "INFO", "file": "logs/rag.log"},
 }
 

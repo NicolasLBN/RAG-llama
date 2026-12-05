@@ -145,18 +145,14 @@
       input.value = "";
       send.disabled = true;
       const pending = add("bot", "Recherche dans le manuel…");
-      try {
-        const response = await fetch("/api/ask", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question, lang: lang.value }),
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || "Erreur serveur");
-        let html = esc(data.answer || "");
-        if (data.sources && data.sources.length) {
+      let answer = "";
+      let meta = { sources: [], confidence: 0 };
+
+      function render(done) {
+        let html = esc(answer);
+        if (done && meta.sources && meta.sources.length) {
           html += '<div class="meta">Sources</div><ul class="sources">';
-          for (const src of data.sources) {
+          for (const src of meta.sources) {
             const start = src.start_page || src.page || "?";
             const end = src.end_page || start;
             const pages = start === end ? "p." + start : "p." + start + "-" + end;
@@ -166,13 +162,56 @@
           }
           html += "</ul>";
         }
-        if (typeof data.confidence === "number" && data.confidence > 0) {
-          html += '<div class="meta">Confiance : ' + data.confidence.toFixed(2) + "</div>";
+        if (done && typeof meta.confidence === "number" && meta.confidence > 0) {
+          html += '<div class="meta">Confiance : ' + meta.confidence.toFixed(2) + "</div>";
         }
+        const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
         pending.innerHTML = html;
+        if (atBottom) log.scrollTop = log.scrollHeight;
+      }
+
+      function handle(event) {
+        if (event.type === "meta") {
+          meta = event;
+        } else if (event.type === "token") {
+          answer += event.text;
+          render(false);
+        } else if (event.type === "error") {
+          throw new Error(event.error || "Erreur serveur");
+        }
+      }
+
+      try {
+        const response = await fetch("/api/ask/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, lang: lang.value }),
+        });
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.error || "Erreur serveur");
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nl;
+          while ((nl = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, nl).trim();
+            buffer = buffer.slice(nl + 1);
+            if (line) handle(JSON.parse(line));
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) handle(JSON.parse(buffer));
+        if (!answer) throw new Error("Réponse vide");
+        render(true);
       } catch (err) {
         pending.classList.add("error");
-        pending.textContent = String(err.message || err);
+        pending.textContent = (answer ? answer + "\n\n" : "") + String(err.message || err);
       } finally {
         send.disabled = false;
         input.focus();

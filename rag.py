@@ -5,7 +5,7 @@ import logging
 import re
 import time
 import unicodedata
-from typing import Any
+from typing import Any, Iterator
 
 import chromadb
 import requests
@@ -35,7 +35,8 @@ MIN_FINAL_SCORE = float(CFG.get("search", "min_final_score", default=0.32))
 ENRICH_QUERY = bool(CFG.get("search", "enrich_query", default=True))
 QUERY_PREFIX = str(CFG.get("embedding", "query_prefix", default="query: "))
 TEMPERATURE = float(CFG.get("generation", "temperature", default=0.0))
-MAX_TOKENS = int(CFG.get("generation", "max_tokens", default=280))
+MAX_TOKENS = int(CFG.get("generation", "max_tokens", default=150))
+REPEAT_PENALTY = float(CFG.get("generation", "repeat_penalty", default=1.1))
 CHAT_TIMEOUT = int(CFG.get("generation", "timeout_s", default=180))
 
 NOT_FOUND = {
@@ -680,6 +681,8 @@ def _system_prompt(lang: str) -> str:
             "Do not use a troubleshooting excerpt to answer a normal operating question. "
             "If the information is absent, answer exactly: "
             f"{NOT_FOUND['en']} "
+            "Answer only the question asked, in at most 5 steps. "
+            "Never mention the excerpts or page numbers. "
             "Stay concise and suited to an operator."
         )
     return (
@@ -693,6 +696,8 @@ def _system_prompt(lang: str) -> str:
         "fonctionnement normal. "
         "Si l'information est absente, tu reponds exactement : "
         f"{NOT_FOUND['fr']} "
+        "Tu reponds uniquement a la question posee, en 5 etapes maximum. "
+        "Tu ne cites jamais les extraits ni les numeros de page. "
         "Tu restes concis et adapte a un operateur."
     )
 
@@ -723,6 +728,60 @@ def _format_instruction(question_type: str, lang: str) -> str:
     return mapping.get(question_type, mapping["explanation"])
 
 
+def _excerpt_body(hit: dict) -> str:
+    """Texte du chunk sans les lignes de prefixe (chemin de section, titre).
+
+    Ce prefixe sert a l'embedding, mais le modele le recopie tel quel
+    ("1 Profiling > NOTE") s'il le voit.
+    """
+    prefix = {str(hit.get("section_path") or "").strip(), str(hit.get("heading") or "").strip()}
+    prefix.discard("")
+    lines = str(hit.get("text", "")).strip().split("\n")
+    while len(lines) > 1 and lines[0].strip() in prefix:
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def _excerpt_block(excerpts: list[dict]) -> str:
+    # Pas d'en-tete "Extrait N [source p.X]" : le petit modele les recopiait
+    # dans ses reponses. Les sources sont affichees a part dans l'UI.
+    # Un titre markdown garde le contexte de section sans etre recopie
+    # (compare au 1.5B : chemin brut, corps seul, "Section :" sont moins bons).
+    parts = []
+    for hit in excerpts:
+        title = str(hit.get("section_path") or hit.get("heading") or "").strip()
+        body = _excerpt_body(hit)
+        parts.append(f"### {title}\n{body}" if title else body)
+    return "\n\n---\n\n".join(parts)
+
+
+def _chat_payload(question: str, excerpts: list[dict], qtype: str, lang: str, stream: bool) -> dict[str, Any]:
+    language_line = (
+        "Answer in English."
+        if lang == "en"
+        else "Reponds en francais."
+        if lang == "fr"
+        else "Answer in the same language as the operator question."
+    )
+    user_prompt = (
+        f"{_excerpt_block(excerpts)}\n\n"
+        f"Type de question: {qtype}\n"
+        f"Question de l'operateur: {question}\n\n"
+        f"{language_line} {_format_instruction(qtype, lang)}"
+    )
+    return {
+        "model": "qwen",
+        "messages": [
+            {"role": "system", "content": _system_prompt(lang if lang != "all" else "fr")},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": TEMPERATURE,
+        "max_tokens": MAX_TOKENS,
+        "repeat_penalty": REPEAT_PENALTY,
+        "stream": stream,
+    }
+
+
 def ask_chat(
     question: str,
     excerpts: list[dict],
@@ -746,41 +805,11 @@ def ask_chat(
             "question_type": qtype,
         }
 
-    excerpt_block = "\n\n".join(
-        (
-            f"Extrait {index} [{hit.get('source', '')} "
-            f"p.{hit.get('start_page') or hit.get('page')}"
-            f"-{hit.get('end_page') or hit.get('page')} "
-            f"| {hit.get('heading', '')}]\n{hit.get('text', '')}"
-        )
-        for index, hit in enumerate(excerpts, start=1)
-    )
-    language_line = (
-        "Answer in English."
-        if lang == "en"
-        else "Reponds en francais."
-        if lang == "fr"
-        else "Answer in the same language as the operator question."
-    )
-    user_prompt = (
-        f"{excerpt_block}\n\n"
-        f"Type de question: {qtype}\n"
-        f"Question de l'operateur: {question}\n\n"
-        f"{language_line} {_format_instruction(qtype, lang)}"
-    )
     started = time.perf_counter()
     try:
         response = requests.post(
             CHAT_URL,
-            json={
-                "model": "qwen",
-                "messages": [
-                    {"role": "system", "content": _system_prompt(lang if lang != "all" else "fr")},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": TEMPERATURE,
-                "max_tokens": MAX_TOKENS,
-            },
+            json=_chat_payload(question, excerpts, qtype, lang, stream=False),
             timeout=CHAT_TIMEOUT,
         )
         response.raise_for_status()
@@ -801,15 +830,48 @@ def ask_chat(
     }
 
 
-def answer_question(
+def stream_chat(
     question: str,
+    excerpts: list[dict],
+    question_type: str,
     lang: str = "fr",
-    n_results: int | None = None,
-    max_distance: float | None = None,
-) -> dict[str, Any]:
-    """Pipeline HMI: recherche, seuil de confiance, puis generation eventuelle."""
-    setup_logging()
-    started = time.perf_counter()
+) -> Iterator[str]:
+    """Appelle Qwen en streaming (SSE OpenAI de llama.cpp) et produit le texte au fil de l'eau."""
+    payload = _chat_payload(question, excerpts, question_type, lang, stream=True)
+    started_text = False
+    try:
+        with requests.post(CHAT_URL, json=payload, timeout=CHAT_TIMEOUT, stream=True) as response:
+            response.raise_for_status()
+            for raw in response.iter_lines():
+                if not raw or not raw.startswith(b"data:"):
+                    continue
+                data = raw[5:].strip()
+                if data == b"[DONE]":
+                    break
+                chunk = json.loads(data.decode("utf-8"))
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                piece = (choices[0].get("delta") or {}).get("content") or ""
+                if not started_text:
+                    piece = piece.lstrip()
+                    if not piece:
+                        continue
+                    started_text = True
+                yield piece
+    except requests.RequestException as exc:
+        raise ChatError(f"llama-chat indisponible ({CHAT_URL}): {exc}") from exc
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ChatError(f"Reponse LLM streaming invalide: {exc}") from exc
+
+
+def _select_excerpts(
+    question: str,
+    lang: str,
+    n_results: int | None,
+    max_distance: float | None,
+) -> tuple[str, list[dict[str, Any]], dict[str, float]]:
+    """Recherche + seuil de confiance. Retourne (type, extraits retenus, timings)."""
     qtype = classify_question(question)
     final_k = n_results if n_results is not None else FINAL_K
     min_semantic = MIN_SEMANTIC_SCORE
@@ -833,6 +895,20 @@ def answer_question(
     )
     if not selected:
         LOGGER.info("Aucun extrait au-dessus du seuil pour %r", question)
+    return qtype, selected, search_timings
+
+
+def answer_question(
+    question: str,
+    lang: str = "fr",
+    n_results: int | None = None,
+    max_distance: float | None = None,
+) -> dict[str, Any]:
+    """Pipeline HMI: recherche, seuil de confiance, puis generation eventuelle."""
+    setup_logging()
+    started = time.perf_counter()
+    qtype, selected, search_timings = _select_excerpts(question, lang, n_results, max_distance)
+    if not selected:
         return {
             "answer": NOT_FOUND.get(lang, NOT_FOUND["fr"]),
             "confidence": 0.0,
@@ -855,3 +931,50 @@ def answer_question(
         "total_time": time.perf_counter() - started,
     }
     return chat
+
+
+def stream_answer(question: str, lang: str = "fr") -> Iterator[dict[str, Any]]:
+    """Comme answer_question, mais produit des evenements au fil de la generation.
+
+    {"type": "meta", "sources", "confidence"}  une fois, avant le texte
+    {"type": "token", "text"}                   morceaux de reponse
+    {"type": "done", "timings"}                 fin
+    Les erreurs remontent en RagError (a convertir par l'appelant).
+    """
+    setup_logging()
+    started = time.perf_counter()
+    qtype, selected, search_timings = _select_excerpts(question, lang, None, None)
+    timings: dict[str, float] = {
+        "embedding_time": search_timings.get("embedding_time", 0.0),
+        "retrieval_time": search_timings.get("retrieval_time", 0.0),
+        "first_token_time": 0.0,
+        "generation_time": 0.0,
+    }
+    if not selected:
+        yield {"type": "meta", "sources": [], "confidence": 0.0}
+        yield {"type": "token", "text": NOT_FOUND.get(lang, NOT_FOUND["fr"])}
+        timings["total_time"] = time.perf_counter() - started
+        yield {"type": "done", "timings": timings}
+        return
+
+    confidence = max((float(hit.get("score") or 0.0) for hit in selected), default=0.0)
+    yield {
+        "type": "meta",
+        "sources": _sources_from_excerpts(selected),
+        "confidence": round(confidence, 4),
+    }
+    gen_started = time.perf_counter()
+    for piece in stream_chat(question, selected, qtype, lang):
+        if not timings["first_token_time"]:
+            timings["first_token_time"] = time.perf_counter() - started
+        yield {"type": "token", "text": piece}
+    timings["generation_time"] = time.perf_counter() - gen_started
+    timings["total_time"] = time.perf_counter() - started
+    LOGGER.debug(
+        "stream first_token=%.3fs generation=%.3fs total=%.3fs type=%s",
+        timings["first_token_time"],
+        timings["generation_time"],
+        timings["total_time"],
+        qtype,
+    )
+    yield {"type": "done", "timings": timings}

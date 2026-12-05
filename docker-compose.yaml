@@ -35,7 +35,7 @@ services:
       - --port
       - "8080"
       - -m
-      - /models/qwen2.5-3b-instruct-q4_k_m.gguf
+      - /models/qwen2.5-1.5b-instruct-q4_k_m.gguf
       - -c
       - "2048"
       - -n

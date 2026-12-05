@@ -51,6 +51,14 @@ CAPTION = re.compile(
     r"^(?:fig(?:ure|\.)?|schema|schéma|illustration|photo)\b",
     re.I,
 )
+LEGEND_ITEM = re.compile(r"^\d{1,2}\.\s+(\S.*)$")
+LEGEND_CONTINUATION_START = re.compile(r"^(?![a-z]\)\s)[a-zàâäçéèêëîïôöùûüÿœ(«\"'’]")
+LEGEND_MAX_CONTINUATION = 3
+LEGEND_LABEL = {
+    "fr": "Légende de la figure",
+    "en": "Figure legend",
+    "de": "Legende der Abbildung",
+}
 FILENAME_META = re.compile(
     r"^(?P<id>[\d.]+)-(?P<lang>fr|en)-v(?P<version>[\d.]+)",
     re.I,
@@ -76,6 +84,7 @@ class Line:
     heading_level: int
     heading_key: str
     image_ids: list[str] = field(default_factory=list)
+    is_legend: bool = False
 
 
 def detect_lang(pdf_path: Path) -> str:
@@ -304,16 +313,80 @@ def extract_page(
     )
 
 
-def page_lines(info: PageInfo) -> list[Line]:
+def find_legend(raw: list[str], start: int) -> tuple[list[str], int] | None:
+    """Repère un bloc de légende de figure ("1. Vis du panneau 2. Bouton de ...").
+
+    Dans les manuels, les listes "N. texte" sont des repères d'image ; les
+    procédures utilisent "-" ou "a)". Sans traitement, Qwen recopie ces repères
+    comme des étapes. Le bloc s'arrête sur une ligne vide ou une ligne qui n'est
+    pas une suite de repère. Un repère seul n'est accepté que suivi d'une ligne
+    vide (évite de capter les tableaux de dépannage numérotés).
+    Retourne (repères, index de fin) ou None.
+    """
+    items: list[str] = []
+    continuation = 0
+    index = start
+    closed = True
+    while index < len(raw):
+        line = raw[index]
+        if not line:
+            break
+        match = LEGEND_ITEM.match(line)
+        if match:
+            items.append(match.group(1).strip())
+            continuation = 0
+        elif (
+            items
+            and continuation < LEGEND_MAX_CONTINUATION
+            and LEGEND_CONTINUATION_START.match(line)
+            and not is_heading(line)
+        ):
+            items[-1] = f"{items[-1]} {line}"
+            continuation += 1
+        else:
+            closed = False
+            break
+        index += 1
+    if not items or (not closed and len(items) < 2):
+        return None
+    return items, index
+
+
+def legend_text(items: list[str], lang: str) -> str:
+    label = LEGEND_LABEL.get(lang, LEGEND_LABEL["fr"])
+    cleaned = [item.rstrip(" .;:") for item in items if item.rstrip(" .;:")]
+    return f"{label} : {' ; '.join(cleaned)}."
+
+
+def page_lines(info: PageInfo, lang: str = "fr") -> list[Line]:
     if is_toc_page(info.text):
         return []
     raw = merge_wrapped_headings(
         merge_split_headings([line.strip() for line in info.text.splitlines()])
     )
     lines: list[Line] = []
-    for item in raw:
+    index = 0
+    while index < len(raw):
+        item = raw[index]
+        index += 1
         if is_noise(item):
             continue
+        if LEGEND_ITEM.match(item):
+            legend = find_legend(raw, index - 1)
+            if legend:
+                items, index = legend
+                lines.append(
+                    Line(
+                        text=legend_text(items, lang),
+                        page=info.page,
+                        is_heading=False,
+                        heading_level=0,
+                        heading_key="",
+                        image_ids=info.image_ids,
+                        is_legend=True,
+                    )
+                )
+                continue
         heading = parse_heading(item)
         if heading:
             level, label = heading
@@ -352,11 +425,14 @@ def collect_sections(lines: list[Line]) -> list[dict[str, Any]]:
     heading = ""
     path = ""
     body: list[str] = []
+    legends: list[str] = []
     pages: list[int] = []
     image_ids: list[str] = []
 
     def flush() -> None:
-        text = " ".join(body).strip()
+        # Légendes de figure en fin de section : le texte de la procédure
+        # arrive d'abord, les repères d'image ne sont plus lus comme des étapes.
+        text = " ".join(body + legends).strip()
         if not heading and not text:
             return
         sections.append(
@@ -373,7 +449,7 @@ def collect_sections(lines: list[Line]) -> list[dict[str, Any]]:
     for line in lines:
         if line.is_heading:
             flush()
-            body, pages, image_ids = [], [], []
+            body, legends, pages, image_ids = [], [], [], []
             if line.heading_level == 99:
                 heading = line.text
                 path = section_path_from_stack(stack + [line.text])
@@ -388,7 +464,7 @@ def collect_sections(lines: list[Line]) -> list[dict[str, Any]]:
             pages.append(line.page)
             image_ids.extend(line.image_ids)
             continue
-        body.append(line.text)
+        (legends if line.is_legend else body).append(line.text)
         pages.append(line.page)
         image_ids.extend(line.image_ids)
     flush()
@@ -499,7 +575,7 @@ def extract_pdf_chunks(pdf_path: Path, enable_ocr: bool) -> tuple[list[dict], li
                         "image_count": len(info.image_ids),
                     }
                 )
-            lines.extend(page_lines(info))
+            lines.extend(page_lines(info, lang))
 
     if not any(info.native_chars or info.ocr_used for info in page_infos):
         LOGGER.warning("PDF sans texte extractible: %s", pdf_path.name)
