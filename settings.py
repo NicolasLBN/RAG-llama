@@ -14,6 +14,7 @@ LOG_DIR = ROOT / "logs"
 MANIFEST_PATH = CHROMA_DIR / "manifest.json"
 OCR_REPORT_PATH = ROOT / "ocr_needed.json"
 IMAGE_CAPTIONS_PATH = ROOT / "image_captions.json"
+KEY_ICONS_PATH = ROOT / "key_icons.json"
 COLLECTION_NAME = "manuals"
 
 EMBED_URL = "http://localhost:8081/v1/embeddings"
@@ -43,7 +44,7 @@ DEFAULTS: dict[str, Any] = {
         "min_final_score": 0.32,
         "enrich_query": True,
     },
-    "generation": {"temperature": 0.0, "max_tokens": 150, "repeat_penalty": 1.1, "timeout_s": 180},
+    "generation": {"temperature": 0.0, "max_tokens": 400, "repeat_penalty": 1.1, "timeout_s": 180},
     "logging": {"level": "INFO", "file": "logs/rag.log"},
 }
 

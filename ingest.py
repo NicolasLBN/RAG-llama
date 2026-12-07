@@ -19,6 +19,7 @@ from settings import (
     CHROMA_DIR,
     HEALTH_EMBED,
     IMAGE_CAPTIONS_PATH,
+    KEY_ICONS_PATH,
     MANIFEST_PATH,
     OCR_REPORT_PATH,
     PDF_DIR,
@@ -285,13 +286,95 @@ def is_toc_page(text: str) -> bool:
     return dotted >= TOC_DOT_LINES
 
 
+def load_key_icons() -> dict[str, str]:
+    data = load_json(KEY_ICONS_PATH, {})
+    icons = data.get("icons", {}) if isinstance(data, dict) else {}
+    return {str(k): str(v) for k, v in icons.items()}
+
+
+KEY_ICONS = load_key_icons()
+KEY_ICON_MAX_SIZE = 30.0  # points : au-delà, ce n'est pas une touche en ligne
+KEY_ICON_MAX_GAP = 25.0  # points entre l'icône et le texte voisin
+
+
+def page_text_with_keys(page: pymupdf.Page) -> str:
+    """Texte natif de la page, avec les touches-images remplacées par leur libellé.
+
+    Les manuels écrivent « Appuyer sur <image> ou <image> » : get_text() perd
+    les images et Qwen ne peut plus citer les touches. On repère ces petites
+    images par empreinte (key_icons.json) et on insère « [▲] » etc. dans la
+    ligne de texte adjacente. Sans touche sur la page : get_text() inchangé.
+    """
+    if not KEY_ICONS:
+        return page.get_text("text")
+    try:
+        infos = page.get_image_info(hashes=True)
+    except Exception as exc:
+        LOGGER.warning("Lecture des icônes impossible p.%s: %s", page.number + 1, exc)
+        return page.get_text("text")
+    keys = []
+    for info in infos:
+        rect = pymupdf.Rect(info["bbox"])
+        if max(rect.width, rect.height) > KEY_ICON_MAX_SIZE:
+            continue
+        label = KEY_ICONS.get(info["digest"].hex())
+        if label:
+            keys.append((rect, label))
+    if not keys:
+        return page.get_text("text")
+
+    lines = [
+        line
+        for block in page.get_text("dict")["blocks"]
+        if block["type"] == 0
+        for line in block["lines"]
+    ]
+    before: dict[int, list[tuple[float, str]]] = {}
+    after: dict[int, list[tuple[float, str]]] = {}
+    for rect, label in keys:
+        cy = (rect.y0 + rect.y1) / 2
+        tolerance = max(rect.height * 0.6, 6.0)
+        best = None
+        for index, line in enumerate(lines):
+            text = "".join(span["text"] for span in line["spans"])
+            if not text.strip():
+                continue
+            x0, y0, x1, y1 = line["bbox"]
+            if abs((y0 + y1) / 2 - cy) > tolerance:
+                continue
+            gap_left = rect.x0 - x1  # ligne à gauche de l'icône
+            gap_right = x0 - rect.x1  # ligne à droite de l'icône
+            if -3 <= gap_left <= KEY_ICON_MAX_GAP:
+                candidate = (0, gap_left, index)
+            elif -3 <= gap_right <= KEY_ICON_MAX_GAP:
+                candidate = (1, gap_right, index)
+            else:
+                continue
+            if best is None or candidate < best:
+                best = candidate
+        if best is None:
+            continue
+        side, _, index = best
+        (after if side == 0 else before).setdefault(index, []).append((rect.x0, label))
+
+    out: list[str] = []
+    for index, line in enumerate(lines):
+        text = "".join(span["text"] for span in line["spans"])
+        if index in before:
+            text = " ".join(label for _, label in sorted(before[index])) + " " + text
+        if index in after:
+            text = text.rstrip() + " " + " ".join(label for _, label in sorted(after[index])) + " "
+        out.append(text + "\n")
+    return "".join(out)
+
+
 def extract_page(
     page: pymupdf.Page,
     page_num: int,
     document_id: str,
     enable_ocr: bool,
 ) -> PageInfo:
-    native = normalize_text(page.get_text("text") or "")
+    native = normalize_text(page_text_with_keys(page) or "")
     native_chars = len(re.sub(r"\s+", "", native))
     image_ids = significant_images(page, page_num, document_id)
     large_visual = len(image_ids) > 0 and native_chars < MIN_NATIVE_CHARS

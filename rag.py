@@ -677,6 +677,8 @@ def _system_prompt(lang: str) -> str:
             "Use ONLY the provided manual excerpts. Do not invent anything. "
             "Never complete a procedure with general knowledge. "
             "Keep numeric values and units exactly as written. "
+            "Keys appear in brackets in the excerpts: quote them exactly where the "
+            "excerpt does, and never add a key that the excerpt does not mention. "
             "Do not mix two different procedures. "
             "Do not use a troubleshooting excerpt to answer a normal operating question. "
             "If the information is absent, answer exactly: "
@@ -691,6 +693,9 @@ def _system_prompt(lang: str) -> str:
         "Tu n'inventes rien. Tu ne completes jamais une procedure avec tes "
         "connaissances generales. "
         "Tu respectes les valeurs numeriques et unites telles qu'ecrites. "
+        "Les touches figurent entre crochets dans les extraits : tu les recopies "
+        "telles quelles la ou l'extrait les cite, et tu n'ajoutes jamais une "
+        "touche absente de l'extrait. "
         "Tu ne melanges pas deux procedures differentes. "
         "Tu n'utilises pas une procedure de depannage pour une question de "
         "fonctionnement normal. "
@@ -815,6 +820,8 @@ def ask_chat(
         response.raise_for_status()
         payload = response.json()
         answer = payload["choices"][0]["message"]["content"].strip()
+        if payload["choices"][0].get("finish_reason") == "length":
+            LOGGER.warning("Reponse tronquee a max_tokens=%s", MAX_TOKENS)
     except requests.RequestException as exc:
         raise ChatError(f"llama-chat indisponible ({CHAT_URL}): {exc}") from exc
     except (ValueError, KeyError, IndexError, TypeError) as exc:
@@ -852,6 +859,8 @@ def stream_chat(
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
+                if choices[0].get("finish_reason") == "length":
+                    LOGGER.warning("Reponse tronquee a max_tokens=%s", MAX_TOKENS)
                 piece = (choices[0].get("delta") or {}).get("content") or ""
                 if not started_text:
                     piece = piece.lstrip()
